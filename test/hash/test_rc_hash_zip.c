@@ -829,7 +829,7 @@ static void test_hash_zeebo_buffer()
 void test_hash_zip(void) {
   TEST_SUITE_BEGIN();
 
-  /* Arduboy FX */
+  /* Arcade */
   TEST(test_hash_arcade);
 
   /* Arduboy FX */

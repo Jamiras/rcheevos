@@ -12,9 +12,30 @@ struct rc_hash_zip_idx
 
 static int rc_hash_zip_idx_sort(const void* a, const void* b)
 {
-  struct rc_hash_zip_idx* A = (struct rc_hash_zip_idx*)a, * B = (struct rc_hash_zip_idx*)b;
+  const struct rc_hash_zip_idx* A = (struct rc_hash_zip_idx*)a;
+  const struct rc_hash_zip_idx* B = (struct rc_hash_zip_idx*)b;
+  /* length includes the null terminator, so a shorter string will sort before a longer one */
   size_t len = (A->length < B->length ? A->length : B->length);
   return memcmp(A->data, B->data, len);
+}
+
+static void rc_hash_normalize_filename(char* filename, size_t filename_len)
+{
+  char* ptr = filename;
+  char* stop = filename + filename_len;
+  while (ptr < stop) {
+    const char c = *ptr;
+    if (c >= 'A' && c <= 'Z') {
+      /* all letters should be lowercase */
+      *ptr = c | 0x20;
+    }
+    else if (c == '\\') {
+      /* all path separators should be forward slashes */
+      *ptr = '/';
+    }
+
+    ++ptr;
+  }
 }
 
 typedef int (RC_CCONV* rc_hash_zip_filter_t)(const char* filename, uint32_t filename_len, uint64_t decomp_size, uint32_t crc32, void* userdata);
@@ -136,7 +157,7 @@ static int rc_hash_zip_file(md5_state_t* md5, void* file_handle,
 
   /* Now process the central directory file records */
   for (i_file = nparents = 0, cdir = cdir_start; i_file < total_files && cdir >= cdir_start && cdir <= cdir_max; i_file++, cdir += cdir_entry_len) {
-    const uint8_t* name, * name_end;
+    const uint8_t* name;
     uint32_t signature = RC_ZIP_READ_LE32(cdir + 0x00);
     uint32_t method = RC_ZIP_READ_LE16(cdir + 0x0A);
     uint32_t crc32 = RC_ZIP_READ_LE32(cdir + 0x10);
@@ -232,13 +253,10 @@ static int rc_hash_zip_file(md5_state_t* md5, void* file_handle,
 
     rc_hash_iterator_verbose_formatted(iterator, "File in ZIP: %.*s (%u bytes, CRC32 = %08X)", filename_len, (const char*)name, (unsigned)decomp_size, crc32);
 
-    /* Convert and store the file name in the hash data buffer */
-    for (name_end = name + filename_len; name != name_end; name++) {
-      *(hashdata++) =
-        (*name == '\\' ? '/' : /* convert back-slashes to regular slashes */
-          (*name >= 'A' && *name <= 'Z') ? (*name | 0x20) : /* convert upper case letters to lower case */
-          *name); /* else use the byte as-is */
-    }
+    /* Store a normalized copy of the file name in the hash data buffer */
+    memcpy(hashdata, name, filename_len);
+    rc_hash_normalize_filename((char*)hashdata, filename_len);
+    hashdata += filename_len;
 
     /* Add zero terminator, CRC32 and decompressed size to the hash data buffer */
     *(hashdata++) = '\0';
@@ -270,7 +288,7 @@ static int rc_hash_zip_file(md5_state_t* md5, void* file_handle,
 
 typedef struct rc_hash_extracted_file
 {
-  char path[64]; /* mod/<id>/<name>.mod or mif/<id>.mif, as a zip directory record holds it */
+  char filename[64];
   uint64_t size;
   uint32_t crc32;
   uint8_t is_module;
@@ -278,8 +296,9 @@ typedef struct rc_hash_extracted_file
 
 static int rc_hash_extracted_file_sort(const void* a, const void* b)
 {
-  struct rc_hash_extracted_file* A = (struct rc_hash_extracted_file*)a, * B = (struct rc_hash_extracted_file*)b;
-  return strcmp(A->path, B->path);
+  const struct rc_hash_extracted_file* A = (struct rc_hash_extracted_file*)a;
+  const struct rc_hash_extracted_file* B = (struct rc_hash_extracted_file*)b;
+  return strcmp(A->filename, B->filename);
 }
 
 static uint32_t rc_hash_crc32(uint32_t crc, const uint8_t* data, size_t size)
@@ -327,7 +346,7 @@ static int rc_hash_read_extracted_file(const rc_hash_iterator_t* iterator, const
   free(buffer);
   rc_file_close(iterator, file_handle);
 
-  rc_hash_iterator_verbose_formatted(iterator, "Read %s (%u bytes, CRC32 = %08X)", file->path, (unsigned)file->size, file->crc32);
+  rc_hash_iterator_verbose_formatted(iterator, "Read %s (%u bytes, CRC32 = %08X)", file->filename, (unsigned)file->size, file->crc32);
   return 1;
 }
 
@@ -336,7 +355,7 @@ static void rc_hash_append_extracted_file(md5_state_t* md5, const rc_hash_extrac
   uint8_t record[12];
 
   /* the file name with its zero terminator, then CRC32 and size, as rc_hash_zip_file records them */
-  md5_append(md5, (const md5_byte_t*)file->path, (int)strlen(file->path) + 1);
+  md5_append(md5, (const md5_byte_t*)file->filename, (int)strlen(file->filename) + 1);
 
   RC_ZIP_WRITE_LE32(&record[0], file->crc32);
   RC_ZIP_WRITE_LE64(&record[4], file->size);
@@ -351,7 +370,7 @@ static int rc_hash_get_extracted_files(const rc_hash_iterator_t* iterator, rc_ha
   if (!dir_handle)
     return 0;
 
-  while (rc_dir_next(iterator, dir_handle, files[index].path, sizeof(files[index].path))) {
+  while (rc_dir_next(iterator, dir_handle, files[index].filename, sizeof(files[index].filename))) {
     if (rc_dir_is_entry_dir(iterator, dir_handle))
       continue;
 
@@ -379,23 +398,17 @@ static int rc_hash_arcade_extracted(char hash[33], const rc_hash_iterator_t* ite
   int num_files = rc_hash_get_extracted_files(iterator, files, sizeof(files)/sizeof(files[0]));
   char path[MAX_PATH];
   md5_state_t md5;
-  int i, j;
+  int i;
 
   if (num_files == 0)
     return 0;
 
   for (i = 0; i < num_files; i++) {
-    snprintf(path, sizeof(path), "%s/%s", iterator->path, files[i].path);
+    snprintf(path, sizeof(path), "%s/%s", iterator->path, files[i].filename);
     if (!rc_hash_read_extracted_file(iterator, path, &files[i]))
       return 0;
 
-    for (j = 0; j < sizeof(files[i].path); j++) {
-      const char c = files[i].path[j];
-      if (!c)
-        break;
-
-      files[i].path[j] = (char)tolower((int)c);
-    }
+    rc_hash_normalize_filename(files[i].filename, strlen(files[i].filename));
   }
 
   qsort(files, num_files, sizeof(struct rc_hash_extracted_file), rc_hash_extracted_file_sort);
@@ -493,7 +506,7 @@ static int64_t rc_hash_zeebo_parse(rc_hash_extracted_file_t* file, const char* p
   const char* folder = is_module ? "mod" : "mif";
   const char* ext = is_module ? ".mod" : ".mif";
   int separators = is_module ? 2 : 1;
-  size_t start = path_len, i;
+  size_t start = path_len;
 
   if (path_len < 4 || strncasecmp(&path[path_len - 4], ext, 4) != 0)
     return -1;
@@ -517,16 +530,16 @@ static int64_t rc_hash_zeebo_parse(rc_hash_extracted_file_t* file, const char* p
     return -1;
 
   start -= 3;
-  if (path_len - start >= sizeof(file->path))
+  if (path_len - start >= sizeof(file->filename))
     return -1;
+  path_len -= start;
 
   /* same conversions as the zip directory records */
-  for (i = start; i < path_len; i++) {
-    const char c = path[i];
-    file->path[i - start] = (c == '\\' ? '/' : (c >= 'A' && c <= 'Z') ? (c | 0x20) : c);
-  }
+  memcpy(file->filename, &path[start], path_len);
+  rc_hash_normalize_filename(file->filename, path_len);
 
-  file->path[path_len - start] = '\0';
+  /* mod/<id>/<name>.mod or mif/<id>.mif, as a zip directory record holds it */
+  file->filename[path_len] = '\0';
   file->is_module = is_module;
   return (int64_t)start;
 }
@@ -534,7 +547,7 @@ static int64_t rc_hash_zeebo_parse(rc_hash_extracted_file_t* file, const char* p
 static size_t rc_hash_zeebo_id_len(const rc_hash_extracted_file_t* file)
 {
   /* the id follows the folder: mod/<id>/<name>.mod or mif/<id>.mif */
-  const char* id = &file->path[4];
+  const char* id = &file->filename[4];
   return file->is_module ? (size_t)(strchr(id, '/') - id) : strlen(id) - 4;
 }
 
@@ -542,7 +555,7 @@ static int rc_hash_zeebo_is_manifest_of(const rc_hash_extracted_file_t* manifest
 {
   const size_t id_len = rc_hash_zeebo_id_len(module);
   return !manifest->is_module && rc_hash_zeebo_id_len(manifest) == id_len &&
-    memcmp(&manifest->path[4], &module->path[4], id_len) == 0;
+    memcmp(&manifest->filename[4], &module->filename[4], id_len) == 0;
 }
 
 static int rc_hash_zeebo_finalize(char hash[33], const rc_hash_iterator_t* iterator,
@@ -550,7 +563,7 @@ static int rc_hash_zeebo_finalize(char hash[33], const rc_hash_iterator_t* itera
 {
   md5_state_t md5;
 
-  rc_hash_iterator_verbose_formatted(iterator, "Hashing Zeebo module %s with manifest %s", module->path, manifest->path);
+  rc_hash_iterator_verbose_formatted(iterator, "Hashing Zeebo module %s with manifest %s", module->filename, manifest->filename);
 
   /* mif/ sorts before mod/, which is the order rc_hash_zip_file would hash them in */
   md5_init(&md5);
@@ -629,7 +642,7 @@ static int rc_hash_zeebo_zip(char hash[33], const rc_hash_iterator_t* iterator)
       for (j = 0; j < state.num_files; j++) {
         if (rc_hash_zeebo_is_manifest_of(&state.files[j], &state.files[i])) {
           if (!module || state.files[j].size > manifest->size ||
-              (state.files[j].size == manifest->size && strcmp(state.files[i].path, module->path) < 0)) {
+              (state.files[j].size == manifest->size && strcmp(state.files[i].filename, module->filename) < 0)) {
             module = &state.files[i];
             manifest = &state.files[j];
           }
